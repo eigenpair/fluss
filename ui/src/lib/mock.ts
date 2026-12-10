@@ -41,6 +41,7 @@ const defaults: Config = {
     pause_ms: 700,
     max_phrase_s: 28,
     preview_interval_ms: 450,
+    turn_silence_ms: 1600,
     gain: 1,
   },
   hotkeys: {
@@ -76,6 +77,9 @@ const defaults: Config = {
   },
 };
 
+const EU25 = ["bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "hr", "hu", "it", "lt", "lv", "mt", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk"];
+const C14 = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"];
+
 const catalog: ModelInfo[] = [
   {
     id: "phonon-2.5-en",
@@ -90,6 +94,9 @@ const catalog: ModelInfo[] = [
     gpu: false,
     recommended: true,
     source: "phonon-2.5-en",
+    language_codes: ["en"],
+    live_preview: true,
+    hints: true,
     installed: true,
   },
   {
@@ -105,6 +112,9 @@ const catalog: ModelInfo[] = [
     gpu: false,
     recommended: false,
     source: "phonon-2.5",
+    language_codes: EU25,
+    live_preview: true,
+    hints: true,
     installed: false,
   },
   {
@@ -120,6 +130,45 @@ const catalog: ModelInfo[] = [
     gpu: true,
     recommended: false,
     source: "istupakov/parakeet-tdt-0.6b-v3-onnx",
+    language_codes: EU25,
+    live_preview: true,
+    hints: false,
+    installed: false,
+  },
+  {
+    id: "cohere-transcribe-2",
+    name: "Cohere Transcribe 2",
+    vendor: "Cohere",
+    engine: "transcribe",
+    tagline: "The most accurate, in 14 languages including Chinese, Japanese and Arabic. Writes when you let go.",
+    languages: "14 languages (ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh)",
+    multilingual: true,
+    download_mb: 2290,
+    memory_mb: 2600,
+    gpu: true,
+    recommended: false,
+    source: "handy-computer/cohere-transcribe-2.0-gguf",
+    language_codes: C14,
+    live_preview: false,
+    hints: false,
+    installed: false,
+  },
+  {
+    id: "cohere-transcribe-2-nano",
+    name: "Cohere Transcribe 2 Nano",
+    vendor: "Cohere",
+    engine: "transcribe",
+    tagline: "Cohere's accuracy at a quarter of the size. Quick even without a GPU. Writes when you let go.",
+    languages: "14 languages (ar, de, el, en, es, fr, it, ja, ko, nl, pl, pt, vi, zh)",
+    multilingual: true,
+    download_mb: 555,
+    memory_mb: 900,
+    gpu: true,
+    recommended: false,
+    source: "handy-computer/cohere-transcribe-2.0-nano-gguf",
+    language_codes: C14,
+    live_preview: false,
+    hints: false,
     installed: false,
   },
   {
@@ -135,6 +184,9 @@ const catalog: ModelInfo[] = [
     gpu: false,
     recommended: false,
     source: "",
+    language_codes: [],
+    live_preview: true,
+    hints: false,
     installed: true,
   },
 ];

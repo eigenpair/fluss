@@ -7,6 +7,7 @@
 pub mod openai;
 pub mod parakeet;
 pub mod phonon;
+pub mod tcpp;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -26,6 +27,8 @@ pub struct DecodeOpts {
     pub hotwords: Vec<String>,
     /// ISO code or None for auto.
     pub language: Option<String>,
+    /// Ask for a clean transcript (no fillers, repetitions, false starts) where the model can.
+    pub clean: bool,
 }
 
 pub trait Engine: Send {
@@ -72,6 +75,7 @@ pub fn installed(id: &str) -> bool {
     match models::find(id).map(|m| m.engine) {
         Some(EngineKind::Phonon) => phonon::installed(id),
         Some(EngineKind::Parakeet) => parakeet::installed(),
+        Some(EngineKind::Transcribe) => tcpp::installed(id),
         Some(EngineKind::Custom) => true,
         None => false,
     }
@@ -81,6 +85,7 @@ fn load(spec: &EngineSpec, progress: &dyn Fn(&str, Option<f32>)) -> Result<Box<d
     match models::find(&spec.id).map(|m| m.engine) {
         Some(EngineKind::Phonon) => Ok(Box::new(phonon::Phonon::start(spec, progress)?)),
         Some(EngineKind::Parakeet) => Ok(Box::new(parakeet::Parakeet::load(spec, progress)?)),
+        Some(EngineKind::Transcribe) => Ok(Box::new(tcpp::Asr::load(spec, progress)?)),
         Some(EngineKind::Custom) => Ok(Box::new(openai::OpenAi::new(&spec.custom)?)),
         None => anyhow::bail!("unknown model `{}`", spec.id),
     }
@@ -333,16 +338,24 @@ impl EngineThread {
 pub fn bench(id: &str, wav: &std::path::Path) -> Result<()> {
     let mut cfg = Config::load().unwrap_or_default();
     cfg.model.id = id.to_string();
+    if let Ok(d) = std::env::var("FLUSS_BENCH_DEVICE") {
+        cfg.model.device = serde_json::from_value(serde_json::Value::String(d))?;
+    }
     let spec = EngineSpec::from_config(&cfg);
     let t = Instant::now();
     let mut e = load(&spec, &|step, p| eprintln!("  {step} {p:?}"))?;
     println!("loaded {} on {} in {} ms", spec.name(), e.device(), t.elapsed().as_millis());
     let pcm = crate::dsp::read_wav(wav)?;
-    for secs in [1.0f32, 3.0, pcm.len() as f32 / 16000.0] {
+    // FLUSS_BENCH_SECS="2.3,7.7,12" times other lengths (each once after the first set).
+    let mut lengths = vec![1.0f32, 3.0, pcm.len() as f32 / 16000.0];
+    let extra: Vec<f32> = std::env::var("FLUSS_BENCH_SECS").unwrap_or_default().split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    let reps = if extra.is_empty() { 5 } else { 2 };
+    lengths.extend(extra);
+    for secs in lengths {
         let n = ((secs * 16000.0) as usize).min(pcm.len());
         let mut times = Vec::new();
         let mut text = String::new();
-        for _ in 0..5 {
+        for _ in 0..reps {
             let t = Instant::now();
             text = e.transcribe(&pcm[..n], &DecodeOpts::default())?.text;
             times.push(t.elapsed().as_secs_f32() * 1000.0);

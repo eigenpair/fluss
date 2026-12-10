@@ -73,6 +73,9 @@
       <Setting title="Pause before typing" hint="A pause this long writes out the sentence.">
         <Slider value={c.audio.pause_ms} min={300} max={2000} step={50} unit=" ms" width={170} onchange={(v) => setCfg("audio.pause_ms", v)} />
       </Setting>
+      <Setting title="End of a sentence" hint="Hands-free with Cohere waits until you finish your sentence; a silence this long ends it anyway.">
+        <Slider value={c.audio.turn_silence_ms} min={800} max={4000} step={100} unit=" ms" width={170} onchange={(v) => setCfg("audio.turn_silence_ms", v)} />
+      </Setting>
       <Setting title="Live preview rate" hint="How often the preview refreshes.">
         <Slider value={c.audio.preview_interval_ms} min={200} max={1500} step={50} unit=" ms" width={170} onchange={(v) => setCfg("audio.preview_interval_ms", v)} />
       </Setting>

@@ -99,6 +99,7 @@ export interface Config {
     pause_ms: number;
     max_phrase_s: number;
     preview_interval_ms: number;
+    turn_silence_ms: number;
     gain: number;
   };
   hotkeys: {
@@ -138,7 +139,7 @@ export interface ModelInfo {
   id: string;
   name: string;
   vendor: string;
-  engine: "phonon" | "parakeet" | "custom";
+  engine: "phonon" | "parakeet" | "transcribe" | "custom";
   tagline: string;
   languages: string;
   multilingual: boolean;
@@ -147,6 +148,12 @@ export interface ModelInfo {
   gpu: boolean;
   recommended: boolean;
   source: string;
+  /** Language codes it understands (empty: whatever the server does). */
+  language_codes: string[];
+  /** Shows text while you speak; without it, text comes when you let go. */
+  live_preview: boolean;
+  /** Can be nudged toward dictionary words. */
+  hints: boolean;
   installed: boolean;
 }
 

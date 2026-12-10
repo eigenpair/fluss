@@ -16,6 +16,7 @@
 ## Features
 
 - **Push-to-talk** (<kbd>Ctrl</kbd>+<kbd>Win</kbd>) and **hands-free** (<kbd>Ctrl</kbd>+<kbd>Win</kbd>+<kbd>Space</kbd>, or double-tap) with a live preview while you speak. Every shortcut can be changed, including mouse buttons and single keys.
+- **Shortcuts you can trust.** Fluss tracks every held key and checks it against what Windows reports, so a key release it never saw (Win+L, a UAC prompt, an app running as administrator) can't leave a phantom Ctrl or Win behind. It notices when Windows drops its keyboard hook and installs it again, starts a new dictation the moment you press even while the previous one is still being typed, and keeps Ctrl+Win+Arrow and other system shortcuts quiet. If you press the shortcut in an app running as administrator, where Windows blocks Fluss, it tells you so. `fluss keys` shows what it saw.
 - **Pre-roll and post-roll buffers** (default 0.5 s each, adjustable). Words you start saying just *before* pressing the shortcut, or finish just *after* letting go, are still captured.
 - **Continuation that understands the seam.** If you dictate again into the same text field without touching anything, Fluss re-decodes the end of the previous audio together with the new audio, so the model decides how the two connect. A period it guessed too early becomes a comma, and the next word stays lowercase. The same happens between pauses in hands-free mode.
 - **One-second corrections.** Right after the model gets a word wrong, press <kbd>Ctrl</kbd>+<kbd>Win</kbd>+<kbd>R</kbd>. The popup is already filled in with *what you just said*. Fluss works out the whole spoken chunk from timing, audio energy and confidence, so a misheard "Omarchy" fills in as "on March 9", not "9". Your cursor starts in **Should be**: type the right spelling and press Enter. The rule is saved and the text you just dictated is fixed in place.
@@ -30,7 +31,15 @@
   | **Phonon 2.5 English** (default) | 158 MB | CPU (AVX-512/AVX2) | English |
   | Phonon 2.5 Multilingual | 170 MB | CPU | 25 European |
   | Parakeet TDT 0.6B v3 | 2.5 GB | GPU (DirectML, any DX12 GPU) or CPU | 25 European |
+  | Cohere Transcribe 2 | 2.3 GB | GPU (Vulkan) or CPU | 14, incl. Chinese, Japanese, Korean, Arabic |
+  | Cohere Transcribe 2 Nano | 0.55 GB | GPU (Vulkan) or CPU | same 14 |
   | Custom endpoint | — | anywhere | depends |
+
+  Cohere Transcribe 2 has no live preview: holding the shortcut records, letting go transcribes the whole thing at once
+  (about 0.2 s for 15 s of speech on a GPU, 0.7 s with Nano on a modern CPU). In hands-free mode Fluss listens for the
+  end of each sentence (Silero VAD plus the Smart Turn v3.2 end-of-turn model) and writes it out while you go on talking;
+  a cut that comes too early is repaired by the seam logic below. "Remove um/uh" also asks the model for its clean
+  transcript style (no repetitions or false starts).
 
   The custom endpoint is any OpenAI-compatible `POST /v1/audio/transcriptions` server, local or online: OpenAI, Groq, whisper.cpp server, speaches, `fermion serve`, and others.
 - **Memory control.** Keep the model loaded forever (the default), unload it after *N* idle minutes (20 by default), or load it only while dictating. If a dictation starts while the model is asleep, audio keeps recording while the model loads, and the overlay shows the progress.
@@ -56,6 +65,7 @@ fluss model list|use|install|load|unload
 fluss transcribe meeting.wav
 fluss dictate start|stop|cancel
 fluss history | logs -f | devices | doctor | autostart on|off
+fluss keys                       the last shortcut key events (for reporting shortcut problems)
 fluss update [--check|--install|--skip]
 fluss uninstall
 fluss ipc <method> [json]        call any daemon method directly
@@ -68,6 +78,7 @@ Every command has `--help`, and `--json` is available for scripts.
 ```
  hotkey hook ─┐                     ┌─ engine thread ── Phonon (managed `fermion serve`, isolated Python via uv)
  microphone ──┼─▶ controller ──────▶│                ── Parakeet (ONNX Runtime in-process, DirectML)
+              │                     │                ── Cohere (transcribe.cpp in-process, Vulkan)
  IPC (CLI/UI)─┘   segmenter,        └─                ── custom endpoint (HTTP)
                   previews, seams,
                   text pipeline ───▶ injector (SendInput / paste) ─▶ focused app
@@ -96,6 +107,8 @@ powershell -File scripts\check.ps1             # what CI runs, plus the UI build
 powershell -File scripts\install-hooks.ps1     # run the quick check before every git push
 cd ui; npm ci; npm run dev                     # settings UI in a browser with a mock backend
 powershell -File scripts\build-installer.ps1   # release binaries + NSIS installer
+powershell -File scripts\e2e.ps1 -Model phonon-2.5-en -Wav speech.wav -Mode free -Seconds 15
+                                               # headless daemon dictates a WAV, prints what it typed
 ```
 
 CI on GitHub only runs the cached Rust tests, and only when Rust code changes. The full cross-platform
@@ -118,7 +131,10 @@ Design language: [`docs/DESIGN.md`](docs/DESIGN.md) — black and gold, Licht Se
 Developer helpers:
 
 - `fluss-daemon --render-overlay <dir>` renders every overlay state to PNG.
-- `fluss-daemon --bench <model> <file.wav>` times decodes.
+- `fluss-daemon --bench <model> <file.wav>` times decodes (`FLUSS_BENCH_DEVICE=cpu`, `FLUSS_BENCH_SECS=2.3,7.7` for more lengths).
+- `fluss-daemon --install <model>` installs a model without the app running.
+- `fluss-daemon --turn-bench <file.wav> [model]` shows where hands-free would cut a recording into turns (and transcribes each).
+- `FLUSS_HEADLESS=1` runs a daemon with no shortcuts, overlay, sounds or windows (with `FLUSS_HOME`, next to the real one).
 - `FLUSS_TEST_SINK=<file>` makes the daemon "type" into a file, for end-to-end tests that never touch the desktop.
 - Setting the microphone device to `file:<path.wav>` streams a WAV as if it were a microphone.
 - `FLUSS_LOG=debug` turns on debug logging.
@@ -129,6 +145,7 @@ macOS and Linux: the core, engines, CLI and settings app build there. Global sho
 
 - [Phonon 2.5](https://huggingface.co/FermionResearch/Phonon-2.5-English) by Fermion Research (CC-BY-4.0).
 - [Parakeet TDT 0.6B v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) by NVIDIA (CC-BY-4.0), ONNX export by [istupakov](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx).
+- [Cohere Transcribe 2](https://huggingface.co/CohereLabs/cohere-transcribe-2.0) and [Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) by Cohere (Apache-2.0), run by [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) (MIT) from its [GGUF conversions](https://huggingface.co/handy-computer); [Silero VAD](https://github.com/snakers4/silero-vad) (MIT) and [Smart Turn v3.2](https://github.com/pipecat-ai/smart-turn) by Pipecat (BSD-2-Clause) for hands-free turns.
 - [Licht Serif](https://zon.sh/licht) by zon.sh (used with permission); [Geist and Geist Mono](https://vercel.com/font) by Vercel (OFL).
 - Built with [Tauri](https://tauri.app), [Svelte](https://svelte.dev), [ONNX Runtime](https://onnxruntime.ai), [cpal](https://github.com/RustAudio/cpal) and [tiny-skia](https://github.com/RazrFalcon/tiny-skia).
 

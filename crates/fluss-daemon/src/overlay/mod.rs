@@ -39,6 +39,20 @@ impl Overlay {
         let (tx, rx) = crossbeam_channel::unbounded();
         let level = Level::default();
         let l2 = level.clone();
+        if crate::platform::headless() {
+            // Test instance: nothing on screen; notices go to the log.
+            std::thread::Builder::new()
+                .name("fluss-overlay".into())
+                .spawn(move || {
+                    while let Ok(m) = rx.recv() {
+                        if let Msg::Notice(t, e) = m {
+                            log::info!("overlay notice{}: {t}", if e { " (error)" } else { "" });
+                        }
+                    }
+                })
+                .expect("spawn overlay");
+            return Self { tx, level };
+        }
         std::thread::Builder::new().name("fluss-overlay".into()).spawn(move || run(rx, l2)).expect("spawn overlay");
         Self { tx, level }
     }

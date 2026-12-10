@@ -51,7 +51,8 @@
         </div>
         {#if !compact}<p class="tag">{m.tagline}</p>{/if}
         <div class="spec mono">
-          <span>{m.multilingual ? (m.engine === "custom" ? "any language" : "25 languages") : "English"}</span>
+          <span>{m.engine === "custom" ? "any language" : m.language_codes.length === 1 ? "English" : `${m.language_codes.length} languages`}</span>
+          {#if !m.live_preview && m.engine !== "custom"}<span title="No live preview: the text appears when you let go. Hands-free writes each sentence as you finish it.">writes on release</span>{/if}
           {#if m.engine !== "custom"}
             <span class:gold={m.installed}>{m.installed ? "installed" : `${size(m.download_mb)} download`}</span>
             <span>~{size(m.memory_mb)} {m.gpu ? "VRAM" : "RAM"}</span>

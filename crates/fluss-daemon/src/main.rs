@@ -7,6 +7,7 @@ mod app;
 mod audio;
 mod dsp;
 mod engine;
+mod gesture;
 mod hotkeys;
 mod inject;
 mod ipc_server;
@@ -17,6 +18,7 @@ mod platform;
 mod provision;
 mod sounds;
 mod tray;
+mod turn;
 mod updater;
 
 use std::sync::atomic::AtomicBool;
@@ -37,6 +39,33 @@ fn main() {
         let id = args.get(i + 1).cloned().unwrap_or_default();
         let wav = args.get(i + 2).cloned().unwrap_or_default();
         if let Err(e) = engine::bench(&id, std::path::Path::new(&wav)) {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--turn-bench") {
+        let wav = args.get(i + 1).cloned().unwrap_or_default();
+        let model = args.get(i + 2).cloned();
+        if let Err(e) = turn::bench(std::path::Path::new(&wav), 1600, model.as_deref()) {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--install") {
+        // Developer tool: `fluss-daemon --install <model-id>` installs without the app running.
+        let id = args.get(i + 1).cloned().unwrap_or_default();
+        let last = std::sync::Mutex::new(String::new());
+        let progress = |step: &str, p: Option<f32>| {
+            let line = format!("{step} {}", p.map(|p| format!("{:.0}%", p * 100.0)).unwrap_or_default());
+            let mut l = last.lock().unwrap();
+            if *l != line {
+                eprintln!("  {line}");
+                *l = line;
+            }
+        };
+        if let Err(e) = provision::install(&id, fluss_core::config::Device::Auto, &progress) {
             eprintln!("{e:#}");
             std::process::exit(1);
         }
@@ -64,6 +93,7 @@ fn main() {
     hotkeys::spawn(tx.clone());
     let audio = audio::spawn(tx.clone());
     let engine = engine::spawn(tx.clone());
+    let turn = turn::spawn(tx.clone());
     let inject = inject::spawn(tx.clone());
     let overlay = overlay::Overlay::spawn();
     let (tray, tray_rx) = tray::channel();
@@ -74,7 +104,7 @@ fn main() {
     let controller = std::thread::Builder::new()
         .name("fluss-controller".into())
         .spawn(move || {
-            let handles = app::Handles { audio, engine, inject, hub, overlay, tray };
+            let handles = app::Handles { audio, engine, inject, hub, overlay, tray, turn };
             app::App::new(tx2, rx, handles, autostart).run();
             q2.store(true, std::sync::atomic::Ordering::Relaxed);
         })
@@ -84,7 +114,13 @@ fn main() {
     if first_run && !quiet {
         platform::open_ui(&[]);
     }
-    tray::run_main_loop(tray_rx, tx, quit);
+    if platform::headless() {
+        while !quit.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = tray_rx.recv_timeout(std::time::Duration::from_millis(200));
+        }
+    } else {
+        tray::run_main_loop(tray_rx, tx, quit);
+    }
     let _ = controller.join();
     log::info!("bye");
     platform::hard_exit(0);

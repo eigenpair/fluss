@@ -10,6 +10,13 @@ pub struct FocusCtx {
     pub app: String,
 }
 
+/// `FLUSS_HEADLESS=1`: a test instance with no shortcuts, overlay, sounds or windows,
+/// so it can run next to the real Fluss without reacting to the user.
+pub fn headless() -> bool {
+    static H: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *H.get_or_init(|| std::env::var("FLUSS_HEADLESS").is_ok_and(|v| !v.is_empty() && v != "0"))
+}
+
 /// Path of a sibling executable (`fluss-settings`, `fluss`) next to this one.
 pub fn sibling_exe(name: &str) -> PathBuf {
     let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
@@ -18,6 +25,10 @@ pub fn sibling_exe(name: &str) -> PathBuf {
 
 /// Launch the settings app with arguments (it is single-instance and forwards them).
 pub fn open_ui(args: &[&str]) {
+    if headless() {
+        log::info!("headless: not opening the settings app {args:?}");
+        return;
+    }
     let exe = sibling_exe("fluss-settings");
     let mut cmd = std::process::Command::new(&exe);
     cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());

@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 use crate::audio::{AudioCmd, AudioEv};
 use crate::dsp::{self, Ring, Vad, BLOCK, SR};
 use crate::engine::{self, DecodeOpts, EngineCmd, EngineEv, EngineSpec, Job, JobDone, JobKind};
+use crate::gesture::{self, Cmd, Facts, Gesture, Mode};
 use crate::hotkeys::{self, HotkeyEv};
 use crate::inject::{Edit, InjectEv};
 use crate::ipc_server::{Hub, IpcCall, Replier};
@@ -38,6 +39,7 @@ use crate::overlay::{OvState, Overlay};
 use crate::platform::{self, FocusCtx};
 use crate::sounds::{self, Sound};
 use crate::tray::TrayCmd;
+use crate::turn::{TurnCmd, TurnEv};
 use crate::updater::{Outcome, UpdateEv, Updater};
 
 pub enum Ev {
@@ -49,18 +51,14 @@ pub enum Ev {
     Install(InstallProgress),
     Tray(TrayCmd),
     Update(UpdateEv),
+    Turn(TurnEv),
 }
 
 const S: fn(f32) -> usize = |secs| (secs * SR as f32) as usize;
-const TAP_MAX: Duration = Duration::from_millis(260);
 const RELEASE_PAUSE_MS: u32 = 220;
 const SEAM_TAIL_S: f32 = 3.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Hold,
-    HandsFree,
-}
+/// A dictation that stopped listening this long ago and still hasn't finished is given up.
+const FINISH_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone, Default)]
 struct Open {
@@ -99,10 +97,12 @@ struct Session {
     last_preview: Option<((usize, usize), Transcript)>,
     preview_text: String,
     capturing: bool,
+    /// The overlay and start sound are out (a modifier-only hold starts silently).
+    shown: bool,
     released: Option<Instant>,
     stop_at: Option<Instant>,
-    tap_since: Option<Instant>,
-    ignore_next_up: bool,
+    /// When capture stopped (watchdog for dictations that never finish).
+    stopped_at: Option<Instant>,
     add_rule_after: bool,
     cancelled: bool,
     pending_edits: usize,
@@ -156,7 +156,20 @@ pub struct App {
     mic_open: bool,
     ring: Ring,
     vad_mem: Vad,
+    /// The dictation that owns the microphone.
     session: Option<Session>,
+    /// Earlier dictations still being transcribed or typed, oldest first. A new
+    /// press doesn't wait for them; their text is typed first.
+    finishing: VecDeque<Session>,
+    gesture: Gesture,
+    /// Samples received from the microphone, and where the last capture ended
+    /// (a new dictation's pre-roll never reuses audio the previous one got).
+    mic_pos: usize,
+    capture_end: usize,
+    blocked_notice: Option<Instant>,
+    turn: Sender<TurnCmd>,
+    /// The turn models couldn't load: hands-free falls back to pauses.
+    turn_failed: bool,
     next_id: u64,
     last: Option<LastInsert>,
     history: VecDeque<HistoryItem>,
@@ -194,6 +207,7 @@ pub struct Handles {
     pub hub: Arc<Hub>,
     pub overlay: Overlay,
     pub tray: crate::tray::TrayHandle,
+    pub turn: Sender<TurnCmd>,
 }
 
 impl App {
@@ -231,6 +245,13 @@ impl App {
             ring,
             vad_mem: Vad::default(),
             session: None,
+            finishing: VecDeque::new(),
+            gesture: Gesture::new(gesture_cfg(&cfg.hotkeys)),
+            mic_pos: 0,
+            capture_end: 0,
+            blocked_notice: None,
+            turn: h.turn,
+            turn_failed: false,
             next_id: 1,
             last: None,
             history: VecDeque::new(),
@@ -321,6 +342,7 @@ impl App {
             Ev::Install(p) => self.on_install(p),
             Ev::Tray(t) => self.on_tray(t),
             Ev::Update(u) => self.on_update(u),
+            Ev::Turn(t) => self.on_turn(t),
         }
     }
 
@@ -328,6 +350,7 @@ impl App {
 
     fn status(&self) -> Status {
         let phase = match &self.session {
+            None if !self.finishing.is_empty() => DictationPhase::Finishing,
             None => DictationPhase::Idle,
             Some(s) if !s.capturing || s.released.is_some() => DictationPhase::Finishing,
             Some(s) if s.mode == Mode::HandsFree => DictationPhase::HandsFree,
@@ -437,13 +460,15 @@ impl App {
             self.last_level = Instant::now();
         }
 
-        let Some(s) = self.session.as_mut() else {
-            self.ring.push(&c);
-            return;
-        };
+        self.ring.push(&c);
+        self.mic_pos += c.len();
+        let turns = self.turn_capable();
+        let Some(s) = self.session.as_mut() else { return };
         if !s.capturing || s.cancelled {
-            self.ring.push(&c);
             return;
+        }
+        if turns {
+            let _ = self.turn.send(TurnCmd::Feed { session: s.id, pcm: c.clone() });
         }
         s.audio.extend_from_slice(&c);
         self.segment();
@@ -452,12 +477,30 @@ impl App {
     // ------------------------------------------------------------- segmentation
 
     fn segment(&mut self) {
-        let pause_ms = {
+        let (mode, released) = {
             let s = self.session.as_ref().unwrap();
-            if s.released.is_some() { RELEASE_PAUSE_MS.min(self.cfg.audio.pause_ms) } else { self.cfg.audio.pause_ms }
+            (s.mode, s.released.is_some())
         };
-        let pause = S(pause_ms as f32 / 1000.0);
-        let max_phrase = S(self.cfg.audio.max_phrase_s.max(5) as f32);
+        let whole = self.decode_on_release();
+        // How a phrase ends: a pause (models with live preview), the end of a turn
+        // (hands-free with a model that writes when you let go), or only the release.
+        let close_on = match (whole, mode) {
+            (true, Mode::Hold) => Close::Never,
+            (true, Mode::HandsFree) if self.turn_capable() => Close::Turn,
+            (true, Mode::HandsFree) => Close::Pause(self.cfg.audio.pause_ms.max(1200)),
+            (false, _) if released => Close::Pause(RELEASE_PAUSE_MS.min(self.cfg.audio.pause_ms)),
+            (false, _) => Close::Pause(self.cfg.audio.pause_ms),
+        };
+        let pause = match close_on {
+            Close::Pause(ms) => S(ms as f32 / 1000.0),
+            _ => usize::MAX,
+        };
+        let max_phrase = match close_on {
+            Close::Never => usize::MAX,
+            // One piece for the model (it splits longer audio itself, less cleanly).
+            Close::Turn => S(self.cfg.audio.max_phrase_s.max(30) as f32),
+            Close::Pause(_) => S(self.cfg.audio.max_phrase_s.max(5) as f32),
+        };
         let mut closes = Vec::new();
         {
             let s = self.session.as_mut().unwrap();
@@ -489,7 +532,7 @@ impl App {
                     }
                 }
                 let voiced = o.voiced_blocks >= 2;
-                if (voiced && o.silence >= pause) || be - o.start >= max_phrase {
+                if (voiced && o.silence >= pause) || be.saturating_sub(o.start) >= max_phrase {
                     let closed = std::mem::replace(&mut s.open, Open { start: be, ..Default::default() });
                     if closed.voiced_blocks >= 2 {
                         closes.push((closed, be));
@@ -549,7 +592,8 @@ impl App {
                 let p = &s.phrases[idx - 1];
                 let a = p.speech_start.max(p.speech_end.saturating_sub(S(SEAM_TAIL_S)));
                 ctx_audio = s.slice(a, p.speech_end + S(0.12));
-            } else if cont_ok {
+            } else if cont_ok && self.finishing.is_empty() {
+                // (With a dictation still finishing, `last` isn't the text this one follows yet.)
                 if let Some(l) = &self.last {
                     ctx_audio = l.tail_audio.clone();
                 }
@@ -576,7 +620,7 @@ impl App {
     }
 
     fn maybe_preview(&mut self) {
-        if self.model.phase != ModelPhase::Ready {
+        if self.model.phase != ModelPhase::Ready || !self.live_preview() {
             return;
         }
         let interval = S(self.cfg.audio.preview_interval_ms.max(150) as f32 / 1000.0);
@@ -629,7 +673,7 @@ impl App {
             l => Some(l.to_string()),
         };
         let hotwords = if self.cfg.model.hotwords { self.rules.hotwords(25) } else { vec![] };
-        DecodeOpts { hotwords, language }
+        DecodeOpts { hotwords, language, clean: self.cfg.text.remove_fillers }
     }
 
     fn engine_is_local(&self) -> bool {
@@ -639,6 +683,66 @@ impl App {
                 u.contains("://127.") || u.contains("://localhost")
             }
             _ => true,
+        }
+    }
+
+    /// The model shows text while you speak.
+    fn live_preview(&self) -> bool {
+        match models::find(&self.cfg.model.id) {
+            Some(m) if m.engine == EngineKind::Custom => self.cfg.custom.live_preview,
+            Some(m) => m.live_preview,
+            None => true,
+        }
+    }
+
+    /// The model transcribes a whole hold at once, when you let go.
+    fn decode_on_release(&self) -> bool {
+        models::find(&self.cfg.model.id).is_some_and(|m| m.engine == EngineKind::Transcribe && !m.live_preview)
+    }
+
+    /// Hands-free is cut by the turn models.
+    fn turn_capable(&self) -> bool {
+        self.decode_on_release() && !self.turn_failed && engine::tcpp::turn_installed()
+    }
+
+    /// The speaker finished a turn: cut the open phrase there.
+    fn on_turn(&mut self, t: TurnEv) {
+        match t {
+            TurnEv::Failed(e) => {
+                self.turn_failed = true;
+                self.notice("error", &format!("Turn detection is unavailable, hands-free uses pauses instead: {}", e.lines().next().unwrap_or("")));
+            }
+            TurnEv::Close { session, at, p } => {
+                let Some(s) = self.session.as_mut() else { return };
+                if s.id != session || !s.capturing || s.released.is_some() || s.mode != Mode::HandsFree || s.cancelled {
+                    return;
+                }
+                let o = &s.open;
+                if at <= o.start + BLOCK || at > s.pos() {
+                    return;
+                }
+                log::debug!("turn ended at {:.2}s ({})", at as f32 / SR as f32, p.map(|p| format!("p={p:.2}")).unwrap_or_else(|| "silence".into()));
+                // Split the open phrase at `at`; speech the energy VAD heard after it stays open.
+                let after = o.speech_end > at + BLOCK;
+                let next = Open {
+                    start: at,
+                    speech_start: after.then_some(at),
+                    speech_end: if after { o.speech_end } else { at },
+                    voiced_blocks: if after { (o.speech_end - at) / BLOCK } else { 0 },
+                    silence: o.silence.min(s.block_pos.saturating_sub(at)),
+                };
+                let mut closed = std::mem::replace(&mut s.open, next);
+                // Silero heard a turn's worth of speech even if the energy gate was unsure
+                // (a quiet voice): then decode the whole span, not the gate's idea of it.
+                if closed.speech_start.is_none() || closed.voiced_blocks < 2 {
+                    closed.speech_start = Some(closed.start);
+                    closed.speech_end = at;
+                }
+                closed.speech_end = closed.speech_end.min(at);
+                closed.voiced_blocks = closed.voiced_blocks.max(2);
+                self.finalize(closed, at);
+                self.trim_session_audio();
+            }
         }
     }
 
@@ -669,7 +773,9 @@ impl App {
         self.load_at = None;
         let mut audio = Vec::new();
         if self.mic_open && self.cfg.audio.keep_mic_open {
-            audio = self.ring.last(S(self.cfg.audio.preroll_ms as f32 / 1000.0));
+            // Never hand the previous dictation's audio to this one a second time.
+            let fresh = self.mic_pos.saturating_sub(self.capture_end);
+            audio = self.ring.last(S(self.cfg.audio.preroll_ms as f32 / 1000.0).min(fresh));
         }
         self.open_mic();
         let ctx = platform::focus_ctx();
@@ -694,10 +800,10 @@ impl App {
             last_preview: None,
             preview_text: String::new(),
             capturing: true,
+            shown: false,
             released: None,
             stop_at: None,
-            tap_since: None,
-            ignore_next_up: false,
+            stopped_at: None,
             add_rule_after: false,
             cancelled: false,
             pending_edits: 0,
@@ -708,17 +814,55 @@ impl App {
             error: None,
         });
         log::debug!("session {id} started ({mode:?}, {pre} samples pre-roll)");
-        hotkeys::ACTIVE.store(true, Ordering::Relaxed);
-        sounds::play(Sound::Start, &self.cfg.general);
-        self.overlay.show(self.overlay_state());
+        if self.turn_capable() {
+            let _ = self.turn.send(TurnCmd::Begin { session: id, max_silence_ms: self.cfg.audio.turn_silence_ms.max(500), hands_free: mode == Mode::HandsFree });
+            if let Some(s) = &self.session {
+                if !s.audio.is_empty() {
+                    let _ = self.turn.send(TurnCmd::Feed { session: id, pcm: s.audio.clone() });
+                }
+            }
+        }
+        self.sync_active();
         if pre > 0 {
             self.segment();
         }
         self.publish();
     }
 
+    /// Start a dictation. One that is still finishing keeps going in the background.
+    fn begin(&mut self, mode: Mode) {
+        if self.session.as_ref().is_some_and(|s| s.capturing && s.released.is_none()) {
+            return; // already listening
+        }
+        if self.session.is_some() {
+            // Its post-roll is cut short: the new dictation takes the microphone from here.
+            self.stop_capture();
+            if let Some(s) = self.session.take() {
+                log::debug!("session {} finishes in the background", s.id);
+                self.finishing.push_back(s);
+            }
+        }
+        self.start_session(mode);
+    }
+
+    /// The overlay and the start sound: the user is clearly dictating.
+    fn show_session(&mut self) {
+        let Some(s) = self.session.as_mut() else { return };
+        if s.shown {
+            return;
+        }
+        s.shown = true;
+        sounds::play(Sound::Start, &self.cfg.general);
+        self.overlay.show(self.overlay_state());
+        self.publish();
+    }
+
+    fn sync_active(&self) {
+        hotkeys::ACTIVE.store(self.session.is_some() || !self.finishing.is_empty(), Ordering::Relaxed);
+    }
+
     fn overlay_state(&self) -> OvState {
-        let Some(s) = &self.session else { return OvState::Hidden };
+        let Some(s) = self.session.as_ref().filter(|s| s.shown) else { return OvState::Hidden };
         if self.model.phase != ModelPhase::Ready {
             return OvState::Loading { progress: self.model.progress };
         }
@@ -740,7 +884,8 @@ impl App {
         }
         s.released = Some(Instant::now());
         s.stop_at = Some(Instant::now() + postroll);
-        s.tap_since = None;
+        // A quick press with speech never got announced; show that it's being finished.
+        s.shown = true;
         // Already silent: finalize right now, post-roll only catches stragglers.
         let quiet = s.open.voiced_blocks >= 1 && s.open.silence >= S(RELEASE_PAUSE_MS as f32 / 1000.0);
         if quiet {
@@ -756,7 +901,10 @@ impl App {
             return;
         }
         s.capturing = false;
+        s.stopped_at = Some(Instant::now());
+        let _ = self.turn.send(TurnCmd::End { session: s.id });
         self.vad_mem = s.vad.carry();
+        self.capture_end = self.mic_pos;
         self.flush_open(true);
         if !self.cfg.audio.keep_mic_open {
             self.mic_close_at = Some(Instant::now() + Duration::from_secs(4));
@@ -764,12 +912,23 @@ impl App {
         self.maybe_finish();
     }
 
+    /// Drop the current dictation (or, with none, the newest one still finishing).
     fn cancel(&mut self, quiet: bool) {
-        if let Some(s) = self.session.take() {
-            let _ = self.engine.send(EngineCmd::Cancel(s.id));
-            log::debug!("session {} cancelled", s.id);
+        let s = match self.session.take() {
+            Some(s) => s,
+            None => match self.finishing.pop_back() {
+                Some(s) => s,
+                None => return,
+            },
+        };
+        let _ = self.engine.send(EngineCmd::Cancel(s.id));
+        let _ = self.turn.send(TurnCmd::End { session: s.id });
+        if s.capturing {
+            self.vad_mem = s.vad.carry();
+            self.capture_end = self.mic_pos;
         }
-        hotkeys::ACTIVE.store(false, Ordering::Relaxed);
+        log::debug!("session {} cancelled", s.id);
+        self.sync_active();
         if quiet {
             self.overlay.hide();
         } else {
@@ -778,21 +937,32 @@ impl App {
         }
         self.after_session();
         self.publish();
+        // A dropped dictation may have been holding up the next one's text.
+        self.emit_ready();
+        self.maybe_finish();
     }
 
     fn maybe_finish(&mut self) {
-        let done = match &self.session {
-            Some(s) => !s.capturing && s.emitted == s.phrases.len() && s.pending_edits == 0,
-            None => false,
-        };
-        if !done {
-            return;
+        let done = |s: &Session| !s.capturing && s.emitted == s.phrases.len() && s.pending_edits == 0;
+        while self.finishing.front().is_some_and(done) {
+            let s = self.finishing.pop_front().unwrap();
+            self.finish_session(s);
         }
-        let s = self.session.take().unwrap();
-        hotkeys::ACTIVE.store(false, Ordering::Relaxed);
+        if self.finishing.is_empty() && self.session.as_ref().is_some_and(done) {
+            let s = self.session.take().unwrap();
+            self.finish_session(s);
+        }
+    }
+
+    fn finish_session(&mut self, s: Session) {
+        self.sync_active();
+        // A newer dictation owns the overlay and the sounds.
+        let foreground = self.session.is_none();
         let typed = !s.text.trim().is_empty();
         if typed {
-            sounds::play(Sound::Stop, &self.cfg.general);
+            if foreground {
+                sounds::play(Sound::Stop, &self.cfg.general);
+            }
             let duration_s = s.started.elapsed().as_secs_f32();
             let latency = match (s.released, s.last_done) {
                 (Some(r), Some(d)) if d >= r => d.duration_since(r).as_millis() as u32,
@@ -810,8 +980,15 @@ impl App {
                 self.history.push_front(item);
                 self.history.truncate(50);
             }
-            self.overlay.hide();
-        } else if s.add_rule_after {
+            if foreground {
+                self.overlay.hide();
+            }
+        } else if s.add_rule_after || !foreground {
+            if foreground {
+                self.overlay.hide();
+            }
+        } else if !s.shown {
+            // Never announced (a tap, a system shortcut): leave no trace.
             self.overlay.hide();
         } else {
             match &s.error {
@@ -856,69 +1033,74 @@ impl App {
             return;
         }
         log::debug!("hotkey {h:?}");
-        match h {
-            HotkeyEv::PttDown => match self.session.as_mut() {
-                None => self.start_session(Mode::Hold),
-                Some(s) if s.tap_since.is_some() => {
-                    // Double tap: lock hands-free.
-                    s.tap_since = None;
-                    s.mode = Mode::HandsFree;
-                    s.ignore_next_up = true;
-                    self.overlay.show(self.overlay_state());
-                    self.publish();
+        let input = match h {
+            HotkeyEv::PttDown => gesture::Input::PttDown,
+            HotkeyEv::PttUp => gesture::Input::PttUp,
+            HotkeyEv::HandsFree => gesture::Input::HandsFree,
+            HotkeyEv::HandsFreeHeld => gesture::Input::HandsFreeHeld,
+            HotkeyEv::Cancel => gesture::Input::Cancel,
+            HotkeyEv::OtherKey => gesture::Input::OtherKey,
+            HotkeyEv::AddRule => {
+                self.open_rule_popup();
+                self.sync_gesture();
+                return;
+            }
+            HotkeyEv::Blocked => {
+                let recent = self.blocked_notice.is_some_and(|t| t.elapsed() < Duration::from_secs(20));
+                if !recent {
+                    self.blocked_notice = Some(Instant::now());
+                    self.overlay.notice("Windows doesn't let Fluss hear shortcuts in, or type into, apps running as administrator", true);
                 }
-                Some(s) if s.mode == Mode::HandsFree && s.released.is_none() => {
-                    s.ignore_next_up = true;
-                    self.release();
-                }
-                Some(_) => {}
+                return;
+            }
+            HotkeyEv::Recorded(_) => return,
+        };
+        let cmds = self.gesture.on(input, Instant::now(), self.facts());
+        self.run_cmds(cmds);
+    }
+
+    fn facts(&self) -> Facts {
+        match &self.session {
+            Some(s) => Facts {
+                speech: s.open.voiced_blocks >= 3 || !s.phrases.is_empty(),
+                voice: s.open.voiced_blocks > 0 || !s.phrases.is_empty(),
+                typed: s.emitted > 0,
             },
-            HotkeyEv::PttUp => {
-                let Some(s) = self.session.as_mut() else { return };
-                if s.ignore_next_up {
-                    s.ignore_next_up = false;
-                    return;
+            None => Facts::default(),
+        }
+    }
+
+    fn run_cmds(&mut self, cmds: Vec<Cmd>) {
+        for c in cmds {
+            log::debug!("gesture: {c:?}");
+            match c {
+                Cmd::Start(mode) => self.begin(mode),
+                Cmd::Show => self.show_session(),
+                Cmd::Lock => {
+                    if let Some(s) = self.session.as_mut().filter(|s| s.released.is_none()) {
+                        s.mode = Mode::HandsFree;
+                        let _ = self.turn.send(TurnCmd::HandsFree { session: s.id });
+                        self.overlay.show(self.overlay_state());
+                        self.publish();
+                    }
                 }
-                if s.mode != Mode::Hold || s.released.is_some() {
-                    return;
-                }
-                if self.cfg.hotkeys.double_tap_lock && s.started.elapsed() < TAP_MAX && s.open.voiced_blocks < 3 {
-                    s.tap_since = Some(Instant::now());
-                    return;
-                }
-                self.release();
-            }
-            HotkeyEv::HandsFree => match self.session.as_mut() {
-                None => self.start_session(Mode::HandsFree),
-                Some(s) if s.released.is_none() && s.mode == Mode::Hold => {
-                    s.mode = Mode::HandsFree;
-                    s.tap_since = None;
-                    s.ignore_next_up = true;
-                    self.overlay.show(self.overlay_state());
-                    self.publish();
-                }
-                Some(s) if s.released.is_none() => {
-                    let _ = s;
-                    self.release();
-                }
-                Some(_) => {}
-            },
-            HotkeyEv::Cancel => {
-                if self.session.is_some() {
-                    self.cancel(false);
+                Cmd::Release => self.release(),
+                Cmd::Cancel { quiet } => {
+                    let unseen = self.session.as_ref().is_some_and(|s| !s.shown);
+                    if self.session.is_some() || !quiet {
+                        self.cancel(quiet || unseen);
+                    }
                 }
             }
-            HotkeyEv::OtherKey => {
-                // Ctrl+Win+Arrow and friends: the user wanted a system shortcut.
-                let quiet_cancel = self.session.as_ref().is_some_and(|s| {
-                    s.mode == Mode::Hold && s.released.is_none() && s.emitted == 0 && s.started.elapsed() < Duration::from_millis(1500)
-                });
-                if quiet_cancel {
-                    self.cancel(true);
-                }
-            }
-            HotkeyEv::AddRule => self.open_rule_popup(),
-            HotkeyEv::Recorded(_) => {}
+        }
+        self.sync_gesture();
+    }
+
+    /// A dictation the shortcuts started ended another way (error, popup, CLI).
+    fn sync_gesture(&mut self) {
+        let listening = self.session.as_ref().is_some_and(|s| s.capturing && s.released.is_none());
+        if self.gesture.expects_capture() && !listening {
+            self.gesture.ended();
         }
     }
 
@@ -950,6 +1132,12 @@ impl App {
                         }
                     }
                 }
+                if phase == ModelPhase::Ready && !was_ready && self.turn_capable() {
+                    let _ = self.turn.send(TurnCmd::Preload);
+                }
+                if phase == ModelPhase::Unloaded && was_ready {
+                    let _ = self.turn.send(TurnCmd::Unload);
+                }
                 if phase == ModelPhase::Ready && !was_ready {
                     if let Some(own) = platform::own_memory_mb() {
                         log::info!("daemon working set {own} MB");
@@ -980,12 +1168,10 @@ impl App {
             }
             return;
         }
-        let Some(s) = self.session.as_mut() else { return };
-        if s.id != d.session || s.cancelled {
-            return;
-        }
         match d.kind {
             JobKind::Preview => {
+                // Previews only ever run for the dictation that is listening.
+                let Some(s) = self.session.as_mut().filter(|s| s.id == d.session && !s.cancelled) else { return };
                 s.preview_inflight = false;
                 if let Ok(tr) = d.result {
                     if d.range.0 == s.open.start {
@@ -1001,6 +1187,7 @@ impl App {
                 self.maybe_preview();
             }
             JobKind::Final => {
+                let Some(s) = self.session_mut(d.session) else { return };
                 if let Some(p) = s.phrases.get_mut(d.phrase) {
                     p.result = Some(d.result);
                 }
@@ -1022,9 +1209,34 @@ impl App {
             && l.at.elapsed() < Duration::from_secs(self.cfg.output.continuation_window_s as u64)
     }
 
+    fn session_mut(&mut self, id: u64) -> Option<&mut Session> {
+        if self.session.as_ref().is_some_and(|s| s.id == id) {
+            return self.session.as_mut();
+        }
+        self.finishing.iter_mut().find(|s| s.id == id)
+    }
+
+    /// Type whatever is ready, strictly in order: older dictations first.
     fn emit_ready(&mut self) {
+        let mut i = 0;
+        while i < self.finishing.len() {
+            let mut s = self.finishing.remove(i).unwrap();
+            self.emit_session(&mut s);
+            let waiting = s.emitted < s.phrases.len();
+            self.finishing.insert(i, s);
+            if waiting {
+                return;
+            }
+            i += 1;
+        }
+        if let Some(mut s) = self.session.take() {
+            self.emit_session(&mut s);
+            self.session = Some(s);
+        }
+    }
+
+    fn emit_session(&mut self, s: &mut Session) {
         loop {
-            let Some(s) = self.session.as_mut() else { return };
             let k = s.emitted;
             let ready = s.phrases.get(k).and_then(|p| p.result.as_ref()).is_some();
             if !ready {
@@ -1039,9 +1251,7 @@ impl App {
                     let msg = format!("Transcription failed: {}", e.lines().next().unwrap_or(""));
                     self.overlay.notice(&msg, true);
                     self.notice("error", &msg);
-                    if let Some(s) = self.session.as_mut() {
-                        s.error = Some(msg);
-                    }
+                    s.error = Some(msg);
                     continue;
                 }
             };
@@ -1085,7 +1295,6 @@ impl App {
             }
             let tag = self.next_id;
             self.next_id += 1;
-            let s = self.session.as_mut().unwrap();
             s.pending_edits += 1;
             self.edit_tags.insert(tag, s.id);
             let _ = self.inject.send(Edit {
@@ -1129,14 +1338,15 @@ impl App {
 
     fn on_injected(&mut self, tag: u64, at: Instant) {
         let Some(sid) = self.edit_tags.remove(&tag) else { return };
-        if let Some(s) = self.session.as_mut() {
-            if s.id == sid {
-                s.pending_edits = s.pending_edits.saturating_sub(1);
-                s.last_done = Some(at);
-                if s.capturing && s.released.is_none() && self.cfg.ui.overlay_preview {
-                    self.overlay.text("");
-                }
-            }
+        let current = self.session.as_ref().is_some_and(|c| c.id == sid);
+        let mut clear = false;
+        if let Some(s) = self.session_mut(sid) {
+            s.pending_edits = s.pending_edits.saturating_sub(1);
+            s.last_done = Some(at);
+            clear = current && s.capturing && s.released.is_none();
+        }
+        if clear && self.cfg.ui.overlay_preview {
+            self.overlay.text("");
         }
         self.maybe_finish();
     }
@@ -1283,35 +1493,40 @@ impl App {
                 self.apply_last_fix();
             }
         }
-        // Session timers.
-        let mut release = false;
-        let mut stop = false;
-        let mut cancel_quiet = false;
-        if let Some(s) = self.session.as_mut() {
-            if let Some(t) = s.tap_since {
-                if t.elapsed() >= Duration::from_millis(self.cfg.hotkeys.double_tap_ms as u64) {
-                    s.tap_since = None;
-                    if s.open.voiced_blocks == 0 && s.phrases.is_empty() {
-                        cancel_quiet = true;
-                    } else {
-                        release = true;
-                    }
-                }
-            }
-            if let Some(t) = s.stop_at {
-                if now >= t && s.capturing {
-                    stop = true;
-                }
-            }
+        // Shortcut timing (announcing a hold, the double-tap window).
+        let cmds = self.gesture.tick(now, self.facts());
+        if !cmds.is_empty() {
+            self.run_cmds(cmds);
         }
-        if cancel_quiet {
-            self.cancel(true);
-        } else if release {
-            self.release();
-        }
-        if stop {
+        // End of post-roll.
+        if self.session.as_ref().is_some_and(|s| s.capturing && s.stop_at.is_some_and(|t| now >= t)) {
             self.stop_capture();
         }
+        self.watchdog();
+    }
+
+    /// A dictation that stopped listening long ago but never finished (an engine
+    /// that hangs, an edit that never completes) must not block the next ones.
+    fn watchdog(&mut self) {
+        let stuck = |s: &Session| s.stopped_at.is_some_and(|t| t.elapsed() > FINISH_TIMEOUT);
+        let ids: Vec<u64> = self.finishing.iter().chain(self.session.iter()).filter(|s| stuck(s)).map(|s| s.id).collect();
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            log::error!("session {id} did not finish within {}s; giving up on it", FINISH_TIMEOUT.as_secs());
+            let _ = self.engine.send(EngineCmd::Cancel(id));
+            if let Some(s) = self.session_mut(id) {
+                for p in s.phrases.iter_mut().filter(|p| p.result.is_none()) {
+                    p.result = Some(Err("the speech engine did not answer in time".into()));
+                }
+                s.pending_edits = 0;
+                s.stopped_at = None;
+            }
+        }
+        self.emit_ready();
+        self.maybe_finish();
+        self.publish();
     }
 
     // ------------------------------------------------------------- install
@@ -1393,10 +1608,13 @@ impl App {
         self.cfg.save().map_err(|e| format!("{e:#}"))?;
         if prev.hotkeys != self.cfg.hotkeys {
             hotkeys::set_bindings(&self.cfg.hotkeys);
+            self.gesture.set_cfg(gesture_cfg(&self.cfg.hotkeys));
         }
         let spec_prev = EngineSpec::from_config(&prev);
         let spec = EngineSpec::from_config(&self.cfg);
         if spec_prev != spec || (prev.model.device != self.cfg.model.device) {
+            self.turn_failed = false;
+            let _ = self.turn.send(TurnCmd::Unload);
             self.model = ModelStatus { id: spec.id.clone(), name: spec.name(), ..Default::default() };
             let _ = self.engine.send(EngineCmd::Configure(spec));
             if self.cfg.general.onboarded && self.cfg.model.residency != Residency::OnDemand && engine::installed(&self.cfg.model.id) {
@@ -1689,22 +1907,24 @@ impl App {
             }
             "devices.list" => reply.ok(serde_json::to_value(crate::audio::list_devices()).unwrap_or_default()),
             "dictation.start" => {
-                if self.session.is_none() {
-                    let hf = params.get("hands_free").and_then(|v| v.as_bool()).unwrap_or(true);
-                    self.start_session(if hf { Mode::HandsFree } else { Mode::Hold });
-                }
+                let hf = params.get("hands_free").and_then(|v| v.as_bool()).unwrap_or(true);
+                let mode = if hf { Mode::HandsFree } else { Mode::Hold };
+                self.begin(mode);
+                self.show_session();
+                self.gesture.external(self.session.as_ref().map(|_| mode));
                 reply.ok(json!(true));
             }
             "dictation.stop" => {
                 self.release();
+                self.gesture.external(None);
                 reply.ok(json!(true));
             }
             "dictation.cancel" => {
-                if self.session.is_some() {
-                    self.cancel(false);
-                }
+                self.cancel(false);
+                self.gesture.external(None);
                 reply.ok(json!(true));
             }
+            "hotkeys.trace" => reply.ok(json!(hotkeys::trace())),
             "transcribe.file" => {
                 let path = std::path::PathBuf::from(ps("path"));
                 match dsp::read_wav(&path) {
@@ -1853,6 +2073,23 @@ fn set_aside(path: &std::path::Path, what: &'static str, err: &str) -> Option<&'
             log::error!("{what}: could not move the damaged file aside: {e}");
             None
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Close {
+    Pause(u32),
+    Turn,
+    Never,
+}
+
+fn gesture_cfg(h: &fluss_core::config::Hotkeys) -> gesture::Cfg {
+    gesture::Cfg {
+        double_tap: h.double_tap_lock,
+        double_tap_gap: Duration::from_millis(h.double_tap_ms as u64),
+        // Ctrl+Win may be the start of a system shortcut (Ctrl+Win+Arrow); a key or button can't.
+        arm: if h.push_to_talk.is_modifier_only() { Duration::from_millis(120) } else { Duration::ZERO },
+        ..gesture::Cfg::default()
     }
 }
 

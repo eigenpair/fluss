@@ -56,7 +56,7 @@ fn synth(sound: Sound, volume: f32) -> Vec<u8> {
 }
 
 pub fn play(sound: Sound, g: &General) {
-    if !g.sounds || g.sound_volume == 0 {
+    if !g.sounds || g.sound_volume == 0 || crate::platform::headless() {
         return;
     }
     imp::play(sound, g.sound_volume);

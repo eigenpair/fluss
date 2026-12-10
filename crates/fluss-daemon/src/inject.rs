@@ -85,7 +85,12 @@ mod imp {
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
-                ki: KEYBDINPUT { wVk: vk, dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() },
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                    dwExtraInfo: crate::hotkeys::OWN_INPUT,
+                    ..Default::default()
+                },
             },
         }
     }
@@ -97,6 +102,7 @@ mod imp {
                 ki: KEYBDINPUT {
                     wScan: u,
                     dwFlags: if up { KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } else { KEYEVENTF_UNICODE },
+                    dwExtraInfo: crate::hotkeys::OWN_INPUT,
                     ..Default::default()
                 },
             },

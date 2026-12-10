@@ -102,6 +102,12 @@ enum Cmd {
     Autostart { state: OnOff },
     /// Check that everything is set up correctly.
     Doctor,
+    /// The last shortcut key events and what Fluss made of them (for reporting shortcut problems).
+    Keys {
+        /// Number of events.
+        #[arg(short = 'n', long, default_value_t = 60)]
+        lines: usize,
+    },
     /// Check for a new version and install it (Fluss restarts by itself).
     Update {
         /// Only check, don't offer to install.
@@ -461,6 +467,19 @@ fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Doctor => doctor(),
+        Cmd::Keys { lines } => {
+            let mut c = Client::connect().context("Fluss is not running")?;
+            let v = c.call("hotkeys.trace", Value::Null)?;
+            let all: Vec<String> = v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            if json_out {
+                print_json(&json!(all));
+            } else {
+                for l in all.iter().skip(all.len().saturating_sub(lines)) {
+                    println!("{l}");
+                }
+            }
+            Ok(())
+        }
         Cmd::Update { check, install, skip } => update(check, install, skip, json_out),
         Cmd::Uninstall => uninstall(),
         Cmd::Setup(SetupCmd::PathAdd) => setup::path(true),
@@ -837,8 +856,8 @@ fn model(m: ModelCmd, json_out: bool) -> Result<()> {
                 } else {
                     dim(&format!("{} MB download", m["download_mb"]))
                 };
-                println!("{mark} {:<14} {:<26} {}", bold(m["id"].as_str().unwrap_or("")), m["name"].as_str().unwrap_or(""), inst);
-                println!("  {:<14} {}", "", dim(m["tagline"].as_str().unwrap_or("")));
+                println!("{mark} {:<26} {:<26} {}", bold(m["id"].as_str().unwrap_or("")), m["name"].as_str().unwrap_or(""), inst);
+                println!("  {:<26} {}", "", dim(m["tagline"].as_str().unwrap_or("")));
             }
             Ok(())
         }

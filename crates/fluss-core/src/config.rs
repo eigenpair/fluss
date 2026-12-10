@@ -162,6 +162,9 @@ pub struct Audio {
     pub max_phrase_s: u32,
     /// How often the live preview refreshes.
     pub preview_interval_ms: u32,
+    /// Hands-free with a model that writes when you let go (Cohere) waits for the end of
+    /// your sentence; a silence this long ends a turn anyway.
+    pub turn_silence_ms: u32,
     /// Input gain multiplier (1.0 = unchanged).
     pub gain: f32,
 }
@@ -176,6 +179,7 @@ impl Default for Audio {
             pause_ms: 700,
             max_phrase_s: 28,
             preview_interval_ms: 450,
+            turn_silence_ms: 1600,
             gain: 1.0,
         }
     }

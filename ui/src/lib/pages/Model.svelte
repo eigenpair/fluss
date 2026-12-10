@@ -9,13 +9,21 @@
   import Slider from "../components/Slider.svelte";
   import Toggle from "../components/Toggle.svelte";
   import { app, setCfg, toast } from "../state.svelte";
+  import type { ModelInfo } from "../types";
 
   const c = $derived(app.config!);
   const st = $derived(app.status?.model);
   const custom = $derived(c.model.id === "custom");
-  const multilingual = $derived(c.model.id === "phonon-2.5" || c.model.id === "parakeet-v3" || custom);
+  let catalog = $state<ModelInfo[]>([]);
+  $effect(() => {
+    call<ModelInfo[]>("model.catalog").then((x) => (catalog = x));
+  });
+  const info = $derived(catalog.find((m) => m.id === c.model.id));
+  // Custom endpoints: whatever the server understands.
+  const codes = $derived(custom ? null : (info?.language_codes ?? null));
+  const multilingual = $derived(custom || (codes != null && codes.length > 1));
 
-  const languages = [
+  const allLanguages = [
     ["auto", "Detect automatically"],
     ["en", "English"],
     ["de", "Deutsch"],
@@ -42,7 +50,13 @@
     ["mt", "Malti"],
     ["ru", "Русский"],
     ["uk", "Українська"],
+    ["zh", "中文"],
+    ["ja", "日本語"],
+    ["ko", "한국어"],
+    ["vi", "Tiếng Việt"],
+    ["ar", "العربية"],
   ].map(([value, label]) => ({ value, label }));
+  const languages = $derived(allLanguages.filter((l) => l.value === "auto" || codes == null || codes.includes(l.value)));
 
   let showKey = $state(false);
   let testing = $state(false);
@@ -108,9 +122,11 @@
         <Select value={c.model.language} options={languages} onchange={(v) => setCfg("model.language", v)} width={190} />
       </Setting>
     {/if}
-    <Setting title="Dictionary as hints" hint="Nudges the model toward your words.">
-      <Toggle checked={c.model.hotwords} onchange={(v) => setCfg("model.hotwords", v)} />
-    </Setting>
+    {#if custom || info?.hints}
+      <Setting title="Dictionary as hints" hint="Nudges the model toward your words.">
+        <Toggle checked={c.model.hotwords} onchange={(v) => setCfg("model.hotwords", v)} />
+      </Setting>
+    {/if}
   </div>
 {/snippet}
 

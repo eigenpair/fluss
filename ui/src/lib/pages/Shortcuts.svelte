@@ -54,6 +54,7 @@
         <dt><Keys combo="Escape" size="sm" /></dt>
         <dd>while listening: cancel</dd>
       </dl>
+      <p class="note muted">Apps running as administrator are off-limits: Windows doesn't let Fluss see shortcuts or type there.</p>
     </div>
   </div>
 </div>
@@ -71,6 +72,10 @@
   }
   dt {
     margin: 0;
+  }
+  .note {
+    margin: 18px 0 0;
+    font-size: 12px;
   }
   dd {
     margin: 0;

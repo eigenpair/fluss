@@ -1,7 +1,8 @@
 //! Installing engines: everything lands under Fluss's data dir and can be
 //! removed by deleting it. Phonon gets an isolated Python runtime built with
 //! `uv` (uv-managed Python, never the system one); Parakeet gets ONNX Runtime
-//! and the model files.
+//! and the model files; Cohere gets the transcribe.cpp runtime, its GGUF and
+//! the hands-free turn models, each checked against a pinned SHA-256.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use anyhow::{bail, Context, Result};
 use fluss_core::config::Device;
 use fluss_core::models::{self, EngineKind};
 
+use crate::engine::tcpp::{self, Asset};
 use crate::engine::{parakeet, phonon};
 
 const UV_VERSION: &str = "0.12.24";
@@ -25,6 +27,7 @@ pub fn install(id: &str, device: Device, progress: Progress) -> Result<()> {
     match models::find(id).map(|m| m.engine) {
         Some(EngineKind::Phonon) => install_phonon(id, progress),
         Some(EngineKind::Parakeet) => install_parakeet(device, progress),
+        Some(EngineKind::Transcribe) => install_transcribe(id, progress),
         Some(EngineKind::Custom) => Ok(()),
         None => bail!("unknown model `{id}`"),
     }
@@ -308,6 +311,164 @@ fn install_parakeet(device: Device, progress: Progress) -> Result<()> {
         let hi = 0.12 + 0.88 * done / total;
         download(&format!("https://huggingface.co/{}/resolve/main/{f}", parakeet::REPO), &dir.join(f), "Downloading Parakeet", lo, hi, progress)?;
     }
+    progress("Installed", Some(1.0));
+    Ok(())
+}
+
+// ------------------------------------------------------------------ transcribe.cpp (Cohere)
+
+/// One ranged request covers at most this much, so a slow or stalled connection
+/// only ever costs one chunk, which is retried from where it stopped.
+const CHUNK: u64 = 128 << 20;
+const RETRIES: u32 = 6;
+
+/// Download a pinned file, resuming and retrying, verifying its SHA-256 as it streams.
+pub fn download_verified(a: &Asset, dest: &Path, what: &str, lo: f32, hi: f32, progress: Progress) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    if dest.exists() {
+        return Ok(());
+    }
+    if let Some(d) = dest.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let part = dest.with_extension("part");
+    // Pick up a previous partial download: hash what is there and continue after it.
+    let mut hasher = Sha256::new();
+    let mut got: u64 = 0;
+    if let Ok(mut f) = std::fs::File::open(&part) {
+        let len = f.metadata()?.len();
+        if len <= a.bytes {
+            progress(&format!("{what} (checking the partial download)"), Some(lo));
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                got += n as u64;
+            }
+        }
+    }
+    if got == 0 {
+        let _ = std::fs::remove_file(&part);
+    } else {
+        log::info!("resuming {} at {} MB", a.file, got >> 20);
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&part)?;
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        // Per chunk: generous for slow lines, but a stalled connection is retried.
+        .timeout_recv_body(Some(Duration::from_secs(300)))
+        .build()
+        .into();
+    let total = a.bytes;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut last = std::time::Instant::now();
+    let mut failures = 0u32;
+    while got < total {
+        let end = (got + CHUNK).min(total) - 1;
+        let attempt = (|| -> Result<()> {
+            let mut resp = agent.get(a.url).header("Range", &format!("bytes={got}-{end}")).call().with_context(|| format!("downloading {}", a.url))?;
+            if resp.status().as_u16() != 206 {
+                bail!("the server did not send a partial download (HTTP {})", resp.status().as_u16());
+            }
+            let mut reader = resp.body_mut().with_config().limit(u64::MAX).reader();
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                f.write_all(&buf[..n])?;
+                hasher.update(&buf[..n]);
+                got += n as u64;
+                if last.elapsed() > Duration::from_millis(150) {
+                    last = std::time::Instant::now();
+                    let label = format!("{what} ({} / {} MB)", got >> 20, total >> 20);
+                    progress(&label, Some(lo + (hi - lo) * got as f32 / total as f32));
+                }
+                if got > end + 1 {
+                    bail!("the server sent more than was asked for");
+                }
+            }
+            if got != end + 1 {
+                bail!("the connection closed early");
+            }
+            Ok(())
+        })();
+        match attempt {
+            Ok(()) => failures = 0,
+            Err(e) => {
+                failures += 1;
+                log::warn!("download of {} interrupted at {} MB: {e:#}", a.file, got >> 20);
+                if failures > RETRIES {
+                    f.flush()?;
+                    return Err(e.context(format!("download failed after {RETRIES} retries (it continues from {} MB next time)", got >> 20)));
+                }
+                progress(&format!("{what} (connection lost, retrying)"), Some(lo + (hi - lo) * got as f32 / total as f32));
+                std::thread::sleep(Duration::from_secs(2u64.pow(failures.min(4))));
+            }
+        }
+    }
+    f.flush()?;
+    drop(f);
+    let hash = format!("{:x}", hasher.finalize());
+    if !a.sha256.is_empty() && hash != a.sha256 {
+        let _ = std::fs::remove_file(&part);
+        bail!("{} is corrupted (SHA-256 {hash}, expected {}); it will be downloaded again", a.file, a.sha256);
+    }
+    std::fs::rename(&part, dest)?;
+    Ok(())
+}
+
+fn install_tcpp_runtime(progress: Progress) -> Result<()> {
+    if tcpp::runtime_installed() {
+        return Ok(());
+    }
+    let dir = tcpp::runtime_dir();
+    let tgz = fluss_core::paths::runtime_dir().join(tcpp::RUNTIME.file);
+    download_verified(&tcpp::RUNTIME, &tgz, "Getting the runtime", 0.0, 0.04, progress)?;
+    progress("Unpacking the runtime", Some(0.04));
+    let tmp = dir.with_extension("part");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(std::fs::File::open(&tgz)?));
+    for e in ar.entries()? {
+        let mut e = e?;
+        let path = e.path()?.into_owned();
+        // transcribe-native-<platform>/<file>: drop the top folder, refuse anything odd.
+        let rel: PathBuf = path.components().skip(1).collect();
+        if rel.as_os_str().is_empty() || rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+            continue;
+        }
+        let out = tmp.join(&rel);
+        if e.header().entry_type().is_dir() {
+            std::fs::create_dir_all(&out)?;
+            continue;
+        }
+        if let Some(d) = out.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        e.unpack(&out)?;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::rename(&tmp, &dir).with_context(|| format!("moving the runtime to {}", dir.display()))?;
+    let _ = std::fs::remove_file(tgz);
+    if !tcpp::runtime_installed() {
+        bail!("the transcribe.cpp runtime did not unpack correctly");
+    }
+    Ok(())
+}
+
+fn install_transcribe(id: &str, progress: Progress) -> Result<()> {
+    let model = tcpp::model_asset(id).with_context(|| format!("no download for `{id}`"))?;
+    install_tcpp_runtime(progress)?;
+    // The turn models are small: fetch them first so hands-free works the moment the model does.
+    download_verified(&tcpp::VAD_MODEL, &tcpp::asset_path(&tcpp::VAD_MODEL), "Getting voice detection", 0.05, 0.06, progress)?;
+    download_verified(&tcpp::TURN_MODEL, &tcpp::asset_path(&tcpp::TURN_MODEL), "Getting turn detection", 0.06, 0.08, progress)?;
+    let name = models::find(id).map(|m| m.name).unwrap_or("the model");
+    download_verified(&model, &tcpp::asset_path(&model), &format!("Downloading {name}"), 0.08, 1.0, progress)?;
     progress("Installed", Some(1.0));
     Ok(())
 }
